@@ -19,7 +19,9 @@ db.alertes.createIndex({ statut: 1, detectee_le: -1 });
 
 // Mesures brutes : lecture par jour par le DAG Airflow
 db.mesures.createIndex({ event_time: 1 });
-db.mesures.createIndex({ message_id: 1 }, { unique: true });
+// Clé naturelle d'une mesure : un capteur n'émet qu'une valeur par type à un instant donné.
+// Un doublon strict (même message publié deux fois) est donc absorbé par l'upsert.
+db.mesures.createIndex({ capteur_id: 1, type: 1, event_time: 1 }, { unique: true });
 
 // Consolidations quotidiennes : upsert idempotent du DAG
 db.consolidations_quotidiennes.createIndex(

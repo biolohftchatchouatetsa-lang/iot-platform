@@ -69,6 +69,21 @@ services:
     networks: [iot-net]
     restart: unless-stopped
 
+  # Outil de test (profil "tests" : ne démarre pas avec un simple "docker compose up").
+  # Lancement : docker compose run --rm service-edge-cases
+  service-edge-cases:
+    build: ./producer
+    profiles: ["tests"]
+    command: ["python", "/app/tests/inject_edge_cases.py"]
+    environment:
+      - KAFKA_BOOTSTRAP=service-kafka:9092
+      - KAFKA_TOPIC=${KAFKA_TOPIC}
+    volumes:
+      - ./tests:/app/tests
+    depends_on:
+      service-kafka: { condition: service_healthy }
+    networks: [iot-net]
+
   service-spark:
     build: ./spark
     # pas de container_name : le service doit pouvoir être scalé

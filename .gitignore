@@ -18,7 +18,8 @@ data-lake/
 *.parquet
 logs/
 *.log
-!tests/logs/.gitkeep
+# ... sauf les traces d'injection, qui font partie des livrables
+!tests/traces/*.log
 
 # IDE / OS
 .vscode/
