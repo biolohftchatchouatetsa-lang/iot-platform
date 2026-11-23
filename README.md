@@ -230,7 +230,54 @@ Pour un vrai partage du travail, le job utilise l'option **`assign`** :
 **Limites assumées :** les micro-batchs sont rapatriés sur le driver (`collect`) avant l'écriture MongoDB, ce qui convient à 60 messages/s mais pas à des millions. Au-delà, il faudrait écrire depuis les exécuteurs (`foreachPartition`) ou passer par le connecteur MongoDB Spark.
 
 ## Partie 4 — Orchestration batch
-_À compléter._
+
+### DAG `iot_consolidation_quotidienne` (`airflow/dags/consolidation.py`)
+Planifié à **02:00 UTC** chaque jour : `extract >> quality_check >> consolidate >> export_parquet`.
+
+| Tâche | Ce qu'elle fait | En cas d'échec |
+|---|---|---|
+| `extract` | lit les mesures de la journée dans `mesures` et les écrit, par lots de 100 000, dans un Parquet de travail (`data-lake/staging/`) | `AirflowException` si aucune mesure (retry possible : les données peuvent arriver en retard) |
+| `quality_check` | volume ≥ 1 000, valeurs dans les bornes physiques, taux de DLQ < 2 % | `AirflowFailException` **sans retry**, avec un message qui liste chaque contrôle KO, car relancer ne corrigerait pas les données |
+| `consolidate` | moyenne, min, max, écart-type (d'échantillon, comme Spark), nb de mesures et d'alertes par (capteur_id, type), puis upsert dans `consolidations_quotidiennes` sur (date, capteur_id, type) | idempotent |
+| `export_parquet` | `data-lake/consolidations/date=YYYY-MM-DD/consolidation.parquet`, écrit dans un fichier temporaire puis renommé | échec si l'écriture est impossible |
+
+- **Bornes de la journée** : elles viennent de la *logical date* et jamais de `datetime.now()`. Le run dont la logical date est `2026-11-22T02:00` traite le 22 novembre de 00:00 à 24:00 UTC. Il s'exécute le 23 à 02:00, ce qui laisse 2 h aux événements en retard pour arriver. Un retry ou un backfill retraite toujours la même journée.
+- **Retries** : `retries=2`, `retry_delay=30 s`, `retry_exponential_backoff=True` (30 s puis environ 60 s), plafonné à 10 min.
+- **Alerte** : `on_failure_callback` n'est appelé qu'après l'échec **définitif**, retries épuisés. Il ajoute une ligne dans `/opt/airflow/logs/alertes_airflow.log` (tâche, jour, numéro d'essai, erreur, lien vers le log).
+- **Catchup** : `catchup=False`. Avec `True` et une `start_date` passée, le premier déploiement lancerait d'office un run pour chaque jour écoulé. Le rattrapage reste possible, mais il est **explicite**, avec `airflow dags backfill`. Attention : même avec `catchup=False`, Airflow lance tout de suite le **dernier** intervalle échu dès qu'il découvre le DAG. Lors du premier test, ce run a démarré pendant que les données historiques étaient encore en cours d'insertion. Le `--reset-dagruns` du backfill le refait proprement.
+- **Idempotence de bout en bout** : chaque tâche écrase ce qu'elle produit, et rien de ce qui est écrit ne dépend de l'heure d'exécution (pas de `maj_le` dans les consolidations, chemin Parquet fixe, lignes triées). Rejouer une journée donne **les mêmes documents et le même fichier, octet pour octet**. Le fichier est horodaté par sa partition `date=`.
+- **Dépendances** : déclarées uniquement avec `>>`.
+
+### Démonstration du backfill (soutenance)
+Le flux temps réel ne contient que la journée en cours. Pour backfiller trois journées passées complètes, on génère d'abord leurs mesures (signal du simulateur, quelques pics, environ 0,1 % de DLQ) :
+```powershell
+docker compose run --rm -v ./tests:/app/tests service-api python tests/generer_historique.py --jours 3
+```
+Ensuite, en remplaçant les dates : `-s` = J-3, `-e` = **le lendemain du dernier jour**. Les bornes du CLI sont comparées aux *logical dates*, qui tombent à 02:00. Avec `-e 2026-11-22`, la borne vaut le 22 à 00:00 et le run du 22 (logical date 22 à 02:00) serait exclu :
+```powershell
+docker compose exec service-airflow airflow dags backfill iot_consolidation_quotidienne -s 2026-11-20 -e 2026-11-23
+docker compose exec service-airflow bash -c "md5sum /opt/airflow/data-lake/consolidations/*/consolidation.parquet"
+# Second passage : même résultat, mêmes empreintes md5, toujours un fichier par jour
+docker compose exec service-airflow airflow dags backfill iot_consolidation_quotidienne -s 2026-11-20 -e 2026-11-23 --reset-dagruns -y
+docker compose exec service-airflow bash -c "md5sum /opt/airflow/data-lake/consolidations/*/consolidation.parquet"
+```
+Pour l'alerte d'échec, on lance une journée sans données. Après 2 retries, environ 1 min 30 :
+```powershell
+docker compose exec service-airflow airflow dags backfill iot_consolidation_quotidienne -s 2026-11-05 -e 2026-11-06
+docker compose exec service-airflow cat /opt/airflow/logs/alertes_airflow.log
+```
+
+### Question — Moyenne batch ou moyenne des fenêtres streaming ?
+```powershell
+docker compose cp tests/comparer_batch_stream.js service-db:/tmp/c.js; docker compose exec service-db mongosh iot --quiet /tmp/c.js
+```
+Les deux divergent légèrement, pour quatre raisons :
+- **Événements tardifs au-delà du watermark** : ils sont écartés des fenêtres, mais stockés dans `mesures` et donc comptés par le batch.
+- **Pondération des fenêtres** : les fenêtres glissantes (30 s, pas de 10 s) se recouvrent, et chaque mesure appartient à 3 fenêtres. La moyenne simple des moyennes de fenêtres donne le même poids à une fenêtre partielle de 5 mesures qu'à une fenêtre de 60. Il faut au minimum pondérer par `nb_mesures`.
+- **Fenêtres à cheval sur minuit** : les fenêtres qui commencent à 23:59:40 et 23:59:50 contiennent des mesures du lendemain. Celles de 00:00:00 en contiennent de la veille, si on les rattache au jour par `fenetre_debut`.
+- **Trous et reprises** : une panne de Spark plus longue que la rétention ou que le watermark laisse des fenêtres manquantes ou partielles. Le batch, lui, relit les données brutes.
+
+**Pour un reporting réglementaire, la source de vérité est le batch.** Il est calculé sur la totalité des mesures brutes de la journée, y compris les retardataires, et ses bornes de journée sont exactes. Il est **déterministe et rejouable** : un auditeur peut relancer le même jour et obtenir le même fichier, octet pour octet. Il passe aussi un contrôle qualité bloquant avant publication. Le streaming sert à la **réactivité** (supervision, alertes en quelques secondes), au prix d'une approximation assumée.
 
 ## Partie 5 — API
 _À compléter._
