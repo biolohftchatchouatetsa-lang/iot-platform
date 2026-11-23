@@ -1,0 +1,2 @@
+pymongo==4.8.0
+# pyarrow est déjà présent dans l'image Airflow : on ne le réinstalle pas pour ne pas casser ses contraintes

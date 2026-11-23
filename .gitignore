@@ -1,0 +1,26 @@
+# Variables d'environnement (secrets)
+.env
+
+# Environnements virtuels Python
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+
+# Node (bonus front React)
+node_modules/
+
+# Checkpoints Spark, data lake et logs générés localement
+checkpoints/
+spark-warehouse/
+data-lake/
+*.parquet
+logs/
+*.log
+!tests/logs/.gitkeep
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store

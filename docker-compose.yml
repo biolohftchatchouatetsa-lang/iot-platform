@@ -1,0 +1,158 @@
+services:
+
+  # ---------------------------------------------------------------------------
+  # Kafka en mode KRaft : un seul nœud qui joue broker + contrôleur (pas de ZooKeeper)
+  # L'image confluentinc tourne déjà avec l'utilisateur non-root "appuser".
+  # ---------------------------------------------------------------------------
+  service-kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    hostname: service-kafka
+    environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID}
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@service-kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # PLAINTEXT      -> trafic interne au réseau Docker (service-kafka:9092)
+      # PLAINTEXT_HOST -> accès depuis la machine hôte (localhost:29092), pratique pour déboguer
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://service-kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      # Un seul broker -> facteur de réplication 1 pour les topics internes
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Interdit la création implicite : le topic doit exister avec 6 partitions
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    ports:
+      - "29092:29092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks: [iot-net]
+
+  # ---------------------------------------------------------------------------
+  # Conteneur one-shot : crée le topic iot.mesures (6 partitions) puis s'arrête.
+  # Les services qui en dépendent attendent "service_completed_successfully".
+  # ---------------------------------------------------------------------------
+  service-kafka-init:
+    image: confluentinc/cp-kafka:7.6.0
+    command: >
+      bash -c "
+        kafka-topics --bootstrap-server service-kafka:9092 --create --if-not-exists
+        --topic ${KAFKA_TOPIC} --partitions ${KAFKA_PARTITIONS} --replication-factor 1 &&
+        kafka-topics --bootstrap-server service-kafka:9092 --describe --topic ${KAFKA_TOPIC}
+      "
+    depends_on:
+      service-kafka: { condition: service_healthy }
+    restart: "no"
+    networks: [iot-net]
+
+  service-producer:
+    build: ./producer
+    environment:
+      - KAFKA_BOOTSTRAP=service-kafka:9092
+      - KAFKA_TOPIC=${KAFKA_TOPIC}
+      - PRODUCER_INTERVAL_MS=${PRODUCER_INTERVAL_MS}
+      - NB_CAPTEURS=${NB_CAPTEURS}
+    depends_on:
+      service-kafka: { condition: service_healthy }
+      service-kafka-init: { condition: service_completed_successfully }
+    networks: [iot-net]
+    restart: unless-stopped
+
+  service-spark:
+    build: ./spark
+    # pas de container_name : le service doit pouvoir être scalé
+    environment:
+      - KAFKA_BOOTSTRAP=service-kafka:9092
+      - KAFKA_TOPIC=${KAFKA_TOPIC}
+      - MONGO_URL=mongodb://service-db:27017/iot
+      - CHECKPOINT_DIR=/checkpoints
+    volumes:
+      # Le checkpoint (offsets Kafka lus + état des fenêtres) doit survivre au conteneur :
+      # après un docker kill, le job repart du dernier micro-batch validé.
+      - spark-checkpoints:/checkpoints
+    depends_on:
+      service-kafka: { condition: service_healthy }
+      service-kafka-init: { condition: service_completed_successfully }
+      service-db: { condition: service_healthy }
+    networks: [iot-net]
+    restart: unless-stopped
+
+  service-db:
+    image: mongo:7.0
+    ports:
+      - "27017:27017"
+    volumes:
+      # Les données MongoDB doivent survivre à la suppression / recréation du conteneur
+      - mongo-data:/data/db
+      # Scripts exécutés une seule fois, au premier démarrage (volume vide) : création des index
+      - ./mongo-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    networks: [iot-net]
+
+  service-airflow:
+    build: ./airflow
+    ports: ["8080:8080"]
+    environment:
+      - MONGO_URL=mongodb://service-db:27017/iot
+      - DATA_LAKE_DIR=/opt/airflow/data-lake
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False
+      - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=False
+      - AIRFLOW_ADMIN_USER=${AIRFLOW_ADMIN_USER}
+      - AIRFLOW_ADMIN_PASSWORD=${AIRFLOW_ADMIN_PASSWORD}
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - airflow-home:/opt/airflow/state
+      - data-lake:/opt/airflow/data-lake
+      - airflow-logs:/opt/airflow/logs
+    depends_on:
+      service-db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "-s", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks: [iot-net]
+    restart: unless-stopped
+
+  service-api:
+    build: ./api
+    ports: ["3001:3001"]
+    environment:
+      - MONGO_URL=mongodb://service-db:27017/iot
+    depends_on:
+      service-db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:3001/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks: [iot-net]
+    restart: unless-stopped
+
+volumes:
+  kafka-data:
+  mongo-data:
+  spark-checkpoints:
+  airflow-home:
+  airflow-logs:
+  data-lake:
+
+networks:
+  iot-net:
+    driver: bridge
