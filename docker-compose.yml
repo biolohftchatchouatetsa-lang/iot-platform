@@ -90,8 +90,11 @@ services:
     environment:
       - KAFKA_BOOTSTRAP=service-kafka:9092
       - KAFKA_TOPIC=${KAFKA_TOPIC}
+      - KAFKA_PARTITIONS=${KAFKA_PARTITIONS}
       - MONGO_URL=mongodb://service-db:27017/iot
       - CHECKPOINT_DIR=/checkpoints
+      # Doit valoir le même nombre que --scale (voir README, partie 3.4)
+      - SPARK_INSTANCES=${SPARK_INSTANCES:-1}
     volumes:
       # Le checkpoint (offsets Kafka lus + état des fenêtres) doit survivre au conteneur :
       # après un docker kill, le job repart du dernier micro-batch validé.
@@ -110,8 +113,6 @@ services:
     volumes:
       # Les données MongoDB doivent survivre à la suppression / recréation du conteneur
       - mongo-data:/data/db
-      # Scripts exécutés une seule fois, au premier démarrage (volume vide) : création des index
-      - ./mongo-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
       interval: 5s

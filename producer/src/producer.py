@@ -12,6 +12,7 @@ pour chacun des trois types (temperature, humidite, vibration).
 """
 import json
 import logging
+import math
 import os
 import random
 import signal
@@ -28,30 +29,42 @@ NB_CAPTEURS = int(os.getenv("NB_CAPTEURS", "10"))
 INTERVAL_S = int(os.getenv("PRODUCER_INTERVAL_MS", "500")) / 1000
 ANOMALY_EVERY_S = float(os.getenv("ANOMALY_EVERY_S", "20"))
 
-# type -> (valeur nominale, bruit gaussien par pas, borne physique min, borne physique max, unité)
+# type -> (valeur nominale, amplitude du cycle, borne physique min, borne physique max, unité)
 PROFILS = {
-    "temperature": (22.0, 0.15, -40.0, 85.0, "°C"),
-    "humidite":    (50.0, 0.50,   0.0, 100.0, "%"),
-    "vibration":   (30.0, 0.80,   0.0, 500.0, "Hz"),
+    "temperature": (22.0, 0.5,  -40.0,  85.0, "°C"),
+    "humidite":    (50.0, 2.0,    0.0, 100.0, "%"),
+    "vibration":   (30.0, 3.0,    0.0, 500.0, "Hz"),
 }
-AMPLITUDE_ANOMALIE = 12  # le pic vaut 12 fois le bruit : très au-delà du seuil de 2 écarts-types
+PERIODE_CYCLE_S = 10.0     # cycle de régulation : 3 cycles complets par fenêtre de 30 s
+PART_BRUIT = 0.2           # bruit uniforme de ±20 % de l'amplitude du cycle
+AMPLITUDE_ANOMALIE = 4.0   # pic de 4 fois l'amplitude : environ 5,6 écarts-types
+
+# Pourquoi pas un simple bruit gaussien ? Avec la règle |v - moyenne| > 2σ, une loi normale
+# place environ 4,6 % des valeurs NORMALES au-delà du seuil : des dizaines de fausses alertes
+# par minute, et des alertes jamais résolues. Le signal choisi ici (cycle sinusoïdal + bruit
+# uniforme borné) ne s'écarte jamais de plus de ~1,7σ de sa moyenne : seuls les vrais pics
+# déclenchent une alerte.
 
 
 class SimulateurCapteur:
-    """Marche aléatoire avec rappel vers une valeur de base propre à chaque capteur."""
+    """Valeur = base propre au capteur + cycle de régulation périodique + petit bruit borné."""
 
     def __init__(self, capteur_id: str):
         self.capteur_id = capteur_id
-        self.base = {t: p[0] + random.uniform(-p[0] * 0.1, p[0] * 0.1) for t, p in PROFILS.items()}
-        self.valeur = dict(self.base)
+        self.base, self.amplitude, self.phase = {}, {}, {}
+        for t, (nominal, amplitude, *_rest) in PROFILS.items():
+            self.base[t] = nominal * random.uniform(0.9, 1.1)
+            self.amplitude[t] = amplitude * random.uniform(0.8, 1.2)
+            self.phase[t] = random.uniform(0, 2 * math.pi)
 
-    def mesurer(self, type_mesure: str, anomalie: bool = False) -> float:
-        _, bruit, vmin, vmax, _ = PROFILS[type_mesure]
-        v = self.valeur[type_mesure]
-        v += 0.1 * (self.base[type_mesure] - v) + random.gauss(0, bruit)  # rappel + bruit
-        self.valeur[type_mesure] = v
-        if anomalie:  # pic ponctuel, non mémorisé dans l'état du capteur
-            v += random.choice((-1, 1)) * AMPLITUDE_ANOMALIE * bruit
+    def mesurer(self, type_mesure: str, instant_s: float, anomalie: bool = False) -> float:
+        _, _, vmin, vmax, _ = PROFILS[type_mesure]
+        a = self.amplitude[type_mesure]
+        v = (self.base[type_mesure]
+             + a * math.sin(2 * math.pi * instant_s / PERIODE_CYCLE_S + self.phase[type_mesure])
+             + random.uniform(-PART_BRUIT * a, PART_BRUIT * a))
+        if anomalie:
+            v += random.choice((-1, 1)) * AMPLITUDE_ANOMALIE * a
         return round(min(max(v, vmin), vmax), 3)
 
 
@@ -108,11 +121,12 @@ def main():
         for capteur in capteurs:
             for type_mesure in PROFILS:
                 anomalie = cible == (capteur.capteur_id, type_mesure)
+                event_time = time.time_ns() // 1_000_000  # temps ÉVÉNEMENTIEL (ms)
                 mesure = {
                     "capteur_id": capteur.capteur_id,
                     "type": type_mesure,
-                    "valeur": capteur.mesurer(type_mesure, anomalie),
-                    "event_time": time.time_ns() // 1_000_000,  # temps ÉVÉNEMENTIEL (ms)
+                    "valeur": capteur.mesurer(type_mesure, event_time / 1000, anomalie),
+                    "event_time": event_time,
                 }
                 if anomalie:
                     log.info("Anomalie injectée : %s", mesure)

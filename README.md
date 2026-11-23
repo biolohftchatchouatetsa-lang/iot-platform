@@ -40,7 +40,7 @@ service-producer ──► service-kafka ──► service-spark ──► servi
 
 Services complémentaires :
 - `service-kafka-init` : conteneur ponctuel qui crée `iot.mesures` avec 6 partitions puis s'arrête. La création automatique de topics est désactivée sur le broker : sans cela, le premier message du producteur créerait le topic avec une seule partition et casserait le parallélisme.
-- `mongo-init/01-indexes.js` : crée les index (dont l'index unique des agrégats) au premier démarrage de MongoDB.
+- Les index MongoDB sont créés par le job Spark à son démarrage (`creer_index`, idempotent). Ils existent donc toujours, même après un `docker compose down -v`.
 
 ## Note de décision d'architecture (ADR)
 
@@ -98,8 +98,9 @@ Un `depends_on` simple attend seulement que le conteneur **démarre**. Or Kafka 
 
 ### Producteur (`producer/src/producer.py`)
 - Toutes les 500 ms, chacun des 10 capteurs publie une mesure par type : 30 messages par tick, soit 60 messages par seconde.
-- Les valeurs suivent une marche aléatoire ramenée vers une valeur de base propre à chaque capteur (environ 22 °C, 50 %, 30 Hz). La série reste ainsi réaliste et continue, ce qu'une simple valeur aléatoire ne donnerait pas.
-- **Anomalies** : toutes les 20 s (`ANOMALY_EVERY_S`), un couple (capteur, type) tiré au hasard reçoit un pic de ±12 fois le bruit, bien au-delà du seuil de 2σ. La spécification 3.2 demande au moins une anomalie par minute.
+- Chaque valeur combine une base propre au capteur (environ 22 °C, 50 %, 30 Hz), un cycle de régulation de 10 s et un petit bruit borné.
+- **Pourquoi pas un bruit gaussien ?** Avec la règle |v − moyenne| > 2σ, une loi normale place environ **4,6 % des valeurs normales** au-delà du seuil. Le premier test du job Spark l'a confirmé : des dizaines de fausses alertes par minute, jamais résolues. Le signal choisi ne s'écarte jamais de plus d'environ 1,7σ de sa moyenne. Seuls les vrais pics déclenchent une alerte.
+- **Anomalies** : toutes les 20 s (`ANOMALY_EVERY_S`), un couple (capteur, type) tiré au hasard reçoit un pic de ±4 fois l'amplitude du cycle, soit environ 5,6σ. La spécification 3.2 demande au moins une anomalie par minute.
 - **Fiabilité** : `acks=all` et `enable.idempotence=true`. Après une coupure, librdkafka se reconnecte avec un délai croissant et renvoie les messages restés en tampon sans créer de doublon dans Kafka.
 
 Vérifier la répartition par clé :
@@ -148,7 +149,85 @@ Sans clé, le partitionneur répartit les messages sur toutes les partitions (pa
 La contrepartie : avec le temps événementiel, Spark ne sait jamais avec certitude qu'une fenêtre est complète. Le **watermark** de 1 min fixe ce compromis : on attend les retardataires jusqu'à 1 min après le plus grand `event_time` vu, puis on ferme la fenêtre et on libère son état. Les événements encore plus tardifs sont écartés.
 
 ## Partie 3 — Traitement en flux
-_À compléter._
+
+### Architecture du job (`spark/jobs/streaming.py`)
+Deux requêtes de streaming lisent le même flux Kafka, chacune avec son propre checkpoint :
+
+| Requête | État | Rôle |
+|---|---|---|
+| `brut` | aucun | validation, envoi des messages malformés en DLQ, écriture des mesures brutes, détection d'anomalies |
+| `agregats` | oui (fenêtres) | watermark 1 min, dédoublonnage, fenêtres 30 s / pas 10 s par (capteur_id, type), mode **append** |
+
+Points clés :
+- **Validation** : les champs JSON sont lus en texte puis convertis explicitement. Un message invalide ne fait jamais planter le job : il part dans `dlq` avec le message brut, la raison (`json_invalide`, `champ_manquant:…`, `valeur_non_numerique`, `type_inconnu`…) et un horodatage `recu_le`.
+- **Agrégation par couple (capteur_id, type)** : moyenne, min, max, écart-type, nombre de mesures. Mélanger des °C, des % et des Hz n'aurait aucun sens physique.
+- **Mode append** : une fenêtre n'est écrite qu'une fois close par le watermark (fin de fenêtre + 1 min). Ses valeurs sont donc **définitives**, et c'est elle qui sert de « fenêtre précédente complète » pour la détection. La contrepartie : un agrégat apparaît environ 1 min 30 après le début de sa fenêtre.
+- **Doublons stricts** : `dropDuplicatesWithinWatermark(capteur_id, type, event_time)` les élimine **avant** le calcul. Sans cela, un message publié deux fois compterait double dans la moyenne, et l'upsert ne corrige pas cette erreur, puisque l'agrégat lui-même serait faux.
+
+### 3.2 — Détection d'anomalies
+Pour chaque mesure valide v, la **référence** est la dernière fenêtre **complète** qui se termine avant la mesure. La valeur testée n'en fait donc pas partie et n'influence pas son propre seuil.
+
+Une fenêtre est **complète** si elle remplit deux conditions :
+1. elle est **finalisée** : le watermark l'a close, ses valeurs ne bougeront plus ;
+2. elle est **couverte** : entre sa première et sa dernière mesure, il s'écoule au moins 80 % de sa durée (`couverture_s ≥ 24 s`).
+
+La seconde condition vient du premier test réel. Au démarrage du flux, les premières fenêtres s'ouvrent avant l'arrivée des données et ne contiennent que quelques secondes de mesures, donc un petit morceau du cycle. Leur écart-type est très sous-estimé (0,09 au lieu d'environ 0,36), et **toutes** les valeurs suivantes dépassaient le seuil : plus de 200 fausses alertes en 10 secondes. Le minimum de 5 observations prévu par la spécification ne suffit pas à écarter ces fenêtres, puisqu'elles en contiennent souvent plus de 5. La même situation se reproduit après une coupure du producteur.
+- Moins de 5 observations dans la référence : pas de détection.
+- Écart-type de référence nul (signal constant) : pas d'alerte.
+- |v − moyenne| > 2 × écart-type : un document est créé dans `alertes`, avec la valeur, la référence utilisée, le z-score et `statut: "active"`.
+- **Résolution** : quand une fenêtre complète postérieure à l'alerte ne contient aucune valeur hors seuil pour le même couple, toutes les alertes actives de ce couple passent à `resolue`, avec `resolue_le` et `resolue_par_fenetre`.
+- L'écriture des alertes est idempotente : clé unique (capteur_id, type, event_time) et `$setOnInsert`. Rejouer un micro-batch ne recrée pas une alerte déjà résolue.
+
+### 3.3 — Garanties de traitement
+| Mécanisme | Mise en œuvre |
+|---|---|
+| Sink idempotent | `UpdateOne(..., upsert=True)` sur la clé métier (capteur_id, type, fenetre_debut) |
+| Index unique | `uniq_capteur_type_fenetre` sur `agregats` (+ `uniq_mesure`, `uniq_alerte`, `uniq_dlq_message`) |
+| DLQ | collection `dlq`, clé unique (partition, offset) : un message rejeté et rejoué n'y figure qu'une fois |
+| Checkpoint | `/checkpoints/instance-<i>-sur-<N>/{brut,agregats}` sur le volume `spark-checkpoints` |
+
+**Sémantique obtenue : effectively-once.** Spark enregistre dans le checkpoint les offsets d'un micro-batch **avant** de le traiter, et marque le batch comme terminé **après** l'écriture. Si le conteneur est tué entre les deux, le batch est rejoué au redémarrage (at-least-once). Comme toutes les écritures sont des upserts sur une clé métier, ce rejeu produit exactement le même état. L'état des fenêtres en cours est lui aussi restauré depuis le checkpoint, donc aucune fenêtre n'est perdue ni comptée deux fois.
+
+### Démonstration (soutenance)
+```powershell
+# État initial
+docker compose cp tests/verifier.js service-db:/tmp/verifier.js; docker compose exec service-db mongosh iot --quiet /tmp/verifier.js
+
+# (1) Arrêt brutal pendant l'ingestion (le producteur continue d'envoyer)
+docker kill iot-platform-service-spark-1
+# ... attendre 30 s ...
+
+# (2) Reprise : le job repart du checkpoint et rattrape les messages accumulés
+docker compose up -d service-spark
+docker compose logs -f service-spark      # "batch brut N" reprend au numéro suivant
+
+# (3) Après environ 2 min : toujours 0 doublon et 0 trou dans les fenêtres, 60 mesures par fenêtre
+docker compose cp tests/verifier.js service-db:/tmp/verifier.js; docker compose exec service-db mongosh iot --quiet /tmp/verifier.js
+
+# (4) Messages malformés injectés -> collection dlq
+docker compose run --rm service-edge-cases
+docker compose cp tests/verifier.js service-db:/tmp/verifier.js; docker compose exec service-db mongosh iot --quiet /tmp/verifier.js
+```
+
+### 3.4 — Passage à l'échelle
+```powershell
+$env:SPARK_INSTANCES=2; docker compose up -d --scale service-spark=2
+# retour à une instance :
+Remove-Item Env:SPARK_INSTANCES; docker compose up -d --scale service-spark=1
+```
+
+**Point important : Spark n'utilise pas les consumer groups Kafka.** Avec l'option `subscribe`, chaque requête Spark lit **toutes** les partitions et gère elle-même ses offsets dans son checkpoint. Deux conteneurs lanceraient donc deux fois le même traitement, sans aucun partage. Ils écriraient en plus dans le même répertoire de checkpoint, ce qui le corromprait.
+
+Pour un vrai partage du travail, le job utilise l'option **`assign`** :
+- chaque conteneur retrouve son numéro (`…-service-spark-1`, `-2`) par une résolution DNS inverse de sa propre IP sur le réseau Docker ;
+- avec `SPARK_INSTANCES=N`, l'instance i lit les partitions p telles que `p % N == i − 1`. Avec 2 instances : `[0, 2, 4]` et `[1, 3, 5]` ;
+- chaque instance a son propre checkpoint `instance-<i>-sur-<N>`. Comme changer N change la répartition, un nouveau N démarre de nouveaux checkpoints depuis `earliest`. Les messages encore présents dans Kafka sont alors retraités, sans effet sur le résultat puisque les upserts sont idempotents.
+
+**Pourquoi le partitionnement par `capteur_id` rend ce scaling sûr :** la clé envoie toutes les mesures d'un capteur dans une seule partition, donc vers **une seule instance**. Chaque fenêtre (capteur, type) est calculée en entier par un seul processus, à partir de toutes ses mesures et dans l'ordre. Les deux instances écrivent sur des clés métier disjointes et ne se gênent jamais. La détection d'anomalies lit et écrit aussi uniquement des couples qui appartiennent à l'instance.
+
+**Avec un topic à clé aléatoire**, les mesures d'un capteur seraient dispersées sur les 6 partitions, donc sur les deux instances. Chaque instance produirait pour la même fenêtre un agrégat **partiel**, par exemple 30 mesures sur 60. Les deux upserts sur la même clé s'écraseraient, et le dernier écrit l'emporterait : moyenne, min et max calculés sur la moitié des points, `nb_mesures` divisé par deux. On ne peut pas recombiner proprement ces résultats après coup, en particulier l'écart-type. Les watermarks des deux instances progresseraient aussi indépendamment, si bien qu'un même événement tardif serait accepté par l'une et rejeté par l'autre.
+
+**Limites assumées :** les micro-batchs sont rapatriés sur le driver (`collect`) avant l'écriture MongoDB, ce qui convient à 60 messages/s mais pas à des millions. Au-delà, il faudrait écrire depuis les exécuteurs (`foreachPartition`) ou passer par le connecteur MongoDB Spark.
 
 ## Partie 4 — Orchestration batch
 _À compléter._
