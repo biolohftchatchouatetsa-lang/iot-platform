@@ -280,4 +280,43 @@ Les deux divergent légèrement, pour quatre raisons :
 **Pour un reporting réglementaire, la source de vérité est le batch.** Il est calculé sur la totalité des mesures brutes de la journée, y compris les retardataires, et ses bornes de journée sont exactes. Il est **déterministe et rejouable** : un auditeur peut relancer le même jour et obtenir le même fichier, octet pour octet. Il passe aussi un contrôle qualité bloquant avant publication. Le streaming sert à la **réactivité** (supervision, alertes en quelques secondes), au prix d'une approximation assumée.
 
 ## Partie 5 — API
-_À compléter._
+
+FastAPI, en lecture seule, sur le port 3001. La documentation interactive est sur **http://localhost:3001/docs**.
+
+| Route | Paramètres | Réponse |
+|---|---|---|
+| `GET /api/capteurs` | — | capteurs connus (ordre naturel) et dernière mesure de chaque type |
+| `GET /api/capteurs/{id}/agregats` | `type`, `debut`, `fin` (ISO 8601), `page`, `taille` (≤ 500) | agrégats du plus récent au plus ancien ; 404 si capteur inconnu |
+| `GET /api/alertes` | `statut` (`active`/`resolue`), `capteur_id`, `page`, `taille` | alertes triées par date de détection décroissante |
+| `GET /api/consolidations` | `date` (YYYY-MM-DD), `capteur_id`, `type`, `page`, `taille` | consolidations du DAG Airflow |
+
+Les réponses paginées ont la forme `{page, taille, total, pages, elements}`. Les paramètres invalides (type inconnu, date mal formée, taille > 500) sont rejetés avec une erreur 422.
+
+```powershell
+curl.exe -s http://localhost:3001/api/capteurs
+curl.exe -s "http://localhost:3001/api/capteurs/capteur-1/agregats?type=temperature&taille=3"
+curl.exe -s "http://localhost:3001/api/capteurs/capteur-1/agregats?type=temperature&debut=2026-11-23T08:00:00Z&fin=2026-11-23T08:05:00Z"
+curl.exe -s "http://localhost:3001/api/alertes?statut=active&taille=5"
+curl.exe -s "http://localhost:3001/api/consolidations?date=2026-11-22&capteur_id=capteur-1"
+```
+Sous PowerShell, utiliser `curl.exe` : `curl` seul est un alias d'`Invoke-WebRequest`.
+
+### Question — Pourquoi l'index composé `{capteur_id: 1, type: 1, fenetre_debut: -1}` ?
+**La requête optimisée** est celle de `GET /api/capteurs/{id}/agregats?type=…&debut=…&fin=…`, triée par `fenetre_debut` décroissant et paginée :
+```js
+db.agregats.find({ capteur_id: "capteur-1", type: "temperature",
+                   fenetre_debut: { $gte: debut, $lt: fin } })
+           .sort({ fenetre_debut: -1 }).limit(50)
+```
+Elle suit la règle **ESR** (*Equality, Sort, Range*) : d'abord les champs filtrés par égalité (`capteur_id`, `type`), puis le champ qui porte le tri et la plage (`fenetre_debut`).
+
+**Avec un index composé**, MongoDB descend directement dans la portion de l'index qui correspond à `capteur-1 / temperature`. Il y lit les clés **déjà triées** par `fenetre_debut` décroissant, entre `debut` et `fin`, et s'arrête au bout de 50 entrées. Il n'y a ni tri en mémoire, ni document lu inutilement : `totalKeysExamined ≈ nReturned`.
+
+**Avec trois index séparés**, MongoDB n'en utilise en pratique qu'un seul, par exemple `capteur_id`. Il doit alors lire **tous** les agrégats de ce capteur (3 types × 8 640 fenêtres par jour), filtrer `type` et la plage document par document, puis **trier en mémoire** avant de couper à 50 résultats. L'intersection d'index existe, mais elle est rarement choisie et ne fournit jamais l'ordre de tri.
+
+**Préfixes de l'index** : il sert aussi aux requêtes sur `{capteur_id}` seul et sur `{capteur_id, type}`, mais pas à une requête sur `type` seul ou sur `fenetre_debut` seul, qui ne sont pas des préfixes.
+- Sans le paramètre `type`, la route n'utilise que le préfixe `capteur_id`. Le tri sur `fenetre_debut` n'est alors plus dans l'ordre de l'index, puisque `type` s'intercale : MongoDB trie en mémoire, ce qui reste acceptable avec la pagination.
+
+**Ordre de tri `-1`** : il correspond à l'usage, les fenêtres les plus récentes d'abord. Pour un tri sur un seul champ, MongoDB sait aussi parcourir un index à l'envers. L'index unique `{capteur_id: 1, type: 1, fenetre_debut: 1}` du sink Spark pourrait donc servir cette requête. Le sens n'est déterminant que pour un tri sur plusieurs champs de directions différentes. On garde l'index exigé par le sujet. En production, on pourrait n'en conserver qu'un seul pour réduire le coût des écritures, puisque chaque index est mis à jour à chaque upsert.
+
+**Limite et amélioration** : avec `skip`, MongoDB parcourt quand même les entrées sautées, et la page 1 000 coûte plus cher que la page 1. Une pagination *keyset* résout ce problème : on passe `avant=<fenetre_debut du dernier élément>`, et la requête devient `fenetre_debut < avant`. Toutes les pages coûtent alors le même prix.
