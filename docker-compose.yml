@@ -44,12 +44,13 @@ services:
   # ---------------------------------------------------------------------------
   service-kafka-init:
     image: confluentinc/cp-kafka:7.6.0
-    command: >
-      bash -c "
+    command:
+      - bash
+      - -c
+      - >-
         kafka-topics --bootstrap-server service-kafka:9092 --create --if-not-exists
         --topic ${KAFKA_TOPIC} --partitions ${KAFKA_PARTITIONS} --replication-factor 1 &&
         kafka-topics --bootstrap-server service-kafka:9092 --describe --topic ${KAFKA_TOPIC}
-      "
     depends_on:
       service-kafka: { condition: service_healthy }
     restart: "no"
